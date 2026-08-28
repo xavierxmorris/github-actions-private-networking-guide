@@ -27,12 +27,12 @@ Ask before recommending *any* runner attached to the network. A "yes" here shoul
 
 ## Round 3 — Disqualifiers
 
-Any "yes" removes options.
+Any answer here eliminates or materially constrains options. Note that some of these *classify* the requirement rather than removing options — in particular, a known source CIDR is not the same thing as a single fixed source address.
 
 - [ ] **"Could the target pull instead of CI pushing to it?"** GitOps agent, queue consumer, deployment worker. *(A "yes" may remove the networking requirement entirely — ask before designing anything.)*
 - [ ] **"Is the target reachable from the internet at all, just firewalled?"** *(If yes and on GHEC → static-IP larger runners may be the whole answer.)*
 - [ ] **"Is outbound traffic on that path subject to TLS interception / break-and-inspect?"** → Rules out VNET injection without a validated custom image.
-- [ ] **"Where must a fixed source address be observed — public internet, peered VNet, VPN, or ExpressRoute?"** Public needs NAT/firewall; private can often use the subnet CIDR. Different answers, different options.
+- [ ] **"Does the target need a known source *range*, or one *fixed* address? And where is it observed — public internet, peered VNet, VPN, or ExpressRoute?"** A range can be a subnet CIDR or a GitHub pool range. A single fixed address on a private path needs SNAT via Azure Firewall, an NVA or a proxy — NAT Gateway solves the public path only.
 - [ ] **"Have you enabled GitHub's IP allow list?"** *(Plain dynamic runner IPs can't be added. Check whether runner→GitHub traffic exits via a stable public IP that can be.)*
 - [ ] **"Which host OS and architecture do the jobs need?"** *(Distinct from the deployment target's OS. macOS rules out VNET injection and ARC; ARC is Linux containers only.)*
 - [ ] **"Which Azure region would the subnet live in?"** Cross-check the supported list — GPU and arm64 lists are far shorter.
@@ -50,12 +50,12 @@ Any "yes" removes options.
 ## Round 5 — Scale, cost and availability
 
 - [ ] Peak concurrent jobs, now and projected? *(Drives subnet sizing at concurrency +30%.)*
-- [ ] How many distinct runner pools would be needed? *(Static IP ranges cap at 10.)*
+- [ ] How many distinct runner pools would be needed? *(Documented limit is 10 static-IP pools; confirm whether a support-approved increase is available and acceptable.)*
 - [ ] Would any pool sit idle for more than 90 days? *(Static IP ranges are deleted and unrecoverable.)*
 - [ ] Is there an Actions budget, is a card on file, and is the spending limit above zero?
 - [ ] Expected monthly Actions minutes and current spend?
 - [ ] Is a cold start of a minute or two acceptable? *(Larger-runner warm pools are smaller than standard.)*
-- [ ] **What is the CI RTO?** Does a single-region CI outage stop releases?
+- [ ] **What is the CI RTO?** Does a single-region CI outage stop releases? *(If the chosen option cannot meet it, do not issue a final recommendation until an option-specific multi-region design and a tested failover procedure do.)*
 - [ ] Is a second-region failover subnet required? *(Public preview, manual cutover — acceptable to the risk team?)*
 
 ## Round 6 — Security and compliance

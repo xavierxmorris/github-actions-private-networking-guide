@@ -14,7 +14,7 @@ Work out which of these the customer actually means before designing anything.
 
 | # | What they might mean | Direction | Answer |
 |---|---|---|---|
-| **A** | Runners must reach *our* private resources (ACR, Key Vault, SQL, AKS API, on-prem Artifactory) | GitHub → customer network | ✅ Options 1–7 below. |
+| **A** | Runners must reach *our* private resources (ACR, Key Vault, SQL, AKS API, on-prem Artifactory) | GitHub → customer network | ✅ Options 2–6 provide or mediate access, each with constraints. Option 7 removes the need for it. Option 1 applies **only** if the target turns out to be internet-reachable and merely IP-filtered. |
 | **B** | Our network must reach github.com / GHE.com over a private endpoint | Customer network → GitHub | ⚠️ No private endpoint exists for GitHub SaaS. See below. |
 | **C** | Deployments fail because the target is behind a private endpoint | GitHub → customer network | ✅ A symptom of A, not a separate requirement. |
 
@@ -40,7 +40,14 @@ Treat as high risk:
 - Unpinned third-party actions and unvetted transitive dependencies.
 - Runner groups shared broadly across an org.
 
-If any apply, do **not** grant broad private-network reachability. Instead: scope runner groups to specific trusted repositories, require approval for workflow changes, use protected environments, pin actions to SHAs, restrict egress to a least-privilege destination list — or use an operation-level broker (Option 5) or a pull-based model (Option 7) so CI never gets a network route at all.
+If any apply, do **not** grant broad private-network reachability.
+
+**Be precise about what does and does not fix this.** Runner-group scoping, protected environments and SHA-pinned actions reduce *who* can reach the runner — they do not make fork-controlled or compromised code trusted. Nor does simply switching architecture:
+
+- **An operation-level gateway (Option 5) helps only when** claims restrict access to protected refs and environments, *and* each exposed operation performs its own authorization. Untrusted code can still invoke anything its token legitimately authorises.
+- **A pull-based model (Option 7) helps only when** an independent, trusted promotion step controls desired state, and the in-network agent verifies artefact identity, signature and policy before applying. Otherwise a compromised job simply publishes a malicious artefact and the agent dutifully deploys it.
+
+The governing rule: **untrusted PR workflows must never be able to mint deployment-authorised tokens, publish promoted artefacts, or update watched GitOps state.** If you cannot guarantee that, escalate to a security architect rather than picking an option from this document.
 
 ---
 
@@ -51,7 +58,7 @@ If any apply, do **not** grant broad private-network reachability. Instead: scop
 Often overlooked, and frequently the right answer. GHEC customers can assign larger runners static IP ranges from GitHub's pool, then allow-list those ranges at the perimeter firewall.
 
 **Pros**
-- **By far the simplest.** No subnet, no delegation, no network team change window.
+- **By far the simplest.** No delegated subnet, no `GitHub.Network` registration, no Azure routing change. *(A firewall or target allow-list change is still required — the network or security team is still involved, just far less deeply.)*
 - Solves the very common real requirement: *"our firewall needs to know where CI is coming from."*
 - Each runner pool autoscales to its max concurrency behind **one shared range** — no need to add runners just to add concurrency.
 - Fully managed compute; keeps the hosted-runner security model.
@@ -61,7 +68,8 @@ Often overlooked, and frequently the right answer. GHEC customers can assign lar
 - **Maximum 10 pools** with static ranges across all larger runners (more by support request).
 - **Ranges are deleted after 90 days of non-use and cannot be recovered** — a genuine operational trap for seasonal or DR-only pipelines.
 - Not available for macOS larger runners.
-- **Mutually exclusive with VNET injection** — you get static IPs *or* VNET injection, never both.
+- **Cannot be combined with VNET injection on the same larger runner.** GitHub-managed static IP ranges and Azure private networking are mutually exclusive per runner. *(A VNET-injected runner can still get stable public egress via customer-managed NAT Gateway or Azure Firewall — that is a different mechanism.)*
+- **The range is shared by the whole pool, so it is not an identity boundary.** Every repository and job permitted to use that pool originates from the same allowed range; the target cannot distinguish trusted from untrusted jobs by source IP. Restrict which repositories can use the pool and keep strong target-side authentication regardless.
 - Only helps if the target is reachable over the internet. Useless for a target that has no public listener at all.
 - Larger-runner per-minute premium applies.
 
@@ -76,7 +84,7 @@ GitHub deploys the runner's network interface card (NIC) into a subnet *you* del
 **Pros**
 - No runner VMs to patch, scale or capacity-plan; GitHub manages compute lifecycle and base images.
 - Ephemeral, clean VM per job — preserves the hosted-runner security model.
-- Traffic to private targets originates from **your delegated subnet's CIDR**, which internal firewalls *can* allow-list. (This is the private-side answer to "we need a known source"; see the caveat in Option 1 for internet-side.)
+- Traffic to private targets originates from **your delegated subnet's CIDR**, so internal firewalls can allow-list a **known range**. ⚠️ This is a known *range*, not a fixed *address* — runner NICs are dynamic within it. A requirement for one stable private source IP needs SNAT through Azure Firewall, an NVA or a proxy.
 - Reaches on-prem and other clouds too, wherever the VNET's routing already goes (ExpressRoute, VPN, peering).
 - Available on **Team and Enterprise** at org level — a common misconception is that it is GHEC-only.
 - Scoped per runner group, so network blast radius can differ per team.
@@ -84,7 +92,7 @@ GitHub deploys the runner's network interface card (NIC) into a subnet *you* del
 
 **Cons**
 - **Larger runners only** (2–64 vCPU, Ubuntu and Windows). No standard runners, **no macOS**. Per-minute cost increase.
-- **No static public IP.** Dynamic only, and mutually exclusive with Option 1. Public-internet egress needs an explicitly configured NAT Gateway or Azure Firewall to be stable.
+- **No GitHub-managed static IP.** Runner addresses are dynamic, and the Option 1 static-range feature cannot be enabled on the same runner. Stable *public* egress is still achievable with a customer-managed NAT Gateway or Azure Firewall.
 - **TLS interception is incompatible.** Runner VMs do not trust your intermediate CA. Custom images *may* let you install it, but you must then validate every runtime's trust store (OS store, Node, Python, Java, Git, Docker) and own image currency — do not promise this as a simple fix.
 - Region-limited (25 regions; 4 for GPU, 8 for arm64). The **delegated subnet** must be in a supported region — the *target* does not.
 - Subnet must be empty, delegated to `GitHub.Network`, sized at max concurrency **+30%**.
@@ -150,7 +158,7 @@ Rather than putting a runner in the network, expose a narrow authenticated door 
 
 **Pros**
 - **No long-lived workflow credentials.** Tokens are short-lived and claim-scoped (repo, ref, environment).
-- Smallest attack surface of any option — you expose specific *operations*, not network reachability. This is the safest choice when workflow code is not fully trusted.
+- Attack surface is substantially narrower than network reachability **when operations are strictly scoped** — you expose specific operations, not a route. Usually the better choice when workflow code is not fully trusted, provided claims are properly enforced.
 - Stateless and horizontally scalable.
 - Runner-OS agnostic; works from standard hosted runners with no larger-runner premium.
 
@@ -195,13 +203,14 @@ Run a VPN client on the runner, peered into the private network. These two are u
 Invert the direction: CI never enters the network. An agent *inside* the boundary pulls signed artefacts or desired state and applies them — Flux/Argo CD, a queue consumer, or a purpose-built deployment worker.
 
 **Pros**
-- **CI gets no network route in at all.** Structurally the smallest trust boundary of any option here.
+- **CI gets no network route in at all.** Removes runner ingress entirely — but shifts trust onto the promotion pipeline, the artefact/config source and the in-network agent.
 - No inbound path, no VPN, no delegated subnet, no runner in the network.
 - Works from standard hosted runners — no larger-runner premium.
-- Strong audit story: the agent authenticates, the artefact is signed, the action is logged inside the boundary.
-- Unaffected by TLS interception, static IP and region constraints.
+- **Can** deliver a strong audit story — where the agent authenticates, desired state is protected, artefacts are signed, signatures and policy are enforced before deployment, and actions are logged inside the boundary. These are design requirements, not inherent properties.
+- Avoids runner-side static-IP and VNET-injection region constraints. *(The agent itself still needs approved outbound connectivity, and may need the corporate CA installed if that path is intercepted.)*
 
 **Cons**
+- **Inverting the direction does not make malicious output safe.** A compromised CI job must not be able to promote arbitrary artefacts or modify watched desired state. Requires protected promotion, immutable digests, signature/provenance verification, admission policy and least-privilege agent credentials. **The in-network agent is itself a high-value deployment principal.**
 - **Only fits deploy-shaped work.** Does not help a build that must reach an internal package registry, or an integration test against a private database.
 - Asynchronous — no direct pass/fail in the workflow without extra feedback plumbing, which developers dislike.
 - Requires an agent inside the network, with its own lifecycle, credentials and monitoring.
@@ -217,17 +226,18 @@ Read this as directional. Several cells are "possible with deliberate design" ra
 
 | | 1. Static-IP LR | 2. VNET inject | 3. Self-hosted VM | 4. ARC/K8s | 5. OIDC GW | 6. Overlay | 7. Pull-based |
 |---|---|---|---|---|---|---|---|
-| Ops burden | **Very low** | Low | High | Very high | Medium | Low | Medium |
+| Ops burden | **Very low** | Low | High | Very high | Medium | Low (POC) / High (prod) | Medium |
 | Time to value | **Hours** | Days | Days–weeks | Weeks | Weeks | Hours | Weeks |
-| Full network reachability | ✗ | ✓ | ✓ | ✓ | ✗ (ops only) | ✓ via subnet router | ✗ (pull only) |
-| Stable source to **internet** target | ✓ native | Needs NAT GW/firewall | Needs configured egress | Needs configured egress | Gateway IP | Via stable exit node | n/a |
-| Stable source to **private** target | n/a | ✓ subnet CIDR | ✓ | ✓ | n/a | Overlay range | n/a |
-| TLS interception OK | n/a | ✗ (custom image, validate) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Full network reachability | ✗ | ✓ | ✓ | ✓ | ✗ (operations only) | ✓ via subnet router | ✗ (pull only) |
+| Known source **range** | ✓ GitHub pool | ✓ subnet CIDR | ✓ | CNI/SNAT-dependent | Gateway IP | Exit-node range | n/a |
+| **Single fixed** source IP | ✗ (pool range) | Needs FW/NVA SNAT | Static NIC or SNAT | Needs designed SNAT | Gateway IP | Exit-node SNAT | n/a |
+| Stable **public** egress | ✓ native | NAT GW / Azure FW | Configured egress | Configured egress | Gateway IP | Stable exit node | n/a |
+| TLS interception OK | n/a | ✗ (custom image + validate) | ✓ | ✓ | ✓ | ✓ | Agent path may need CA |
 | Long-lived **workflow** secret | None | None | None | None | **None** | WG: yes / TS: no | None |
-| Long-lived **control-plane** cred | None | None | Usually (autoscaler) | Usually (App/PAT) | n/a | Key/OAuth client | Agent cred |
-| Runner OS | Ubuntu/Win/mac | Ubuntu/Win only | Any (mac needs Apple HW) | Linux containers | OS-agnostic | OS-agnostic | OS-agnostic |
+| Long-lived **control-plane** cred | None | None | Usually (autoscaler) | Usually (App/PAT) | n/a | Key / OAuth client | Agent cred |
+| Runner OS | Ubuntu/Win *(no macOS)* | Ubuntu/Win only | Any (macOS needs Apple HW) | Linux containers | OS-agnostic | Client/action dependent | OS-agnostic |
 | Scale to zero | ✓ | ✓ | Customer-engineered | Pods ✓ / cluster ✗ | n/a | Peer stays up | n/a |
-| Safe with untrusted code | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✓ |
+| Safe with **untrusted** code | ✗ — allowed jobs still reach the target | ✗ | ✗ | ✗ | ⚠️ Conditional — strict claim scoping + per-op authz | ✗ | ⚠️ Conditional — trusted promotion + verification |
 | Plan required | **GHEC** | Team/Ent | Any | Any | Any | Any | Any |
 
 ---
@@ -235,52 +245,82 @@ Read this as directional. Several cells are "possible with deliberate design" ra
 ## 5. Decision guide
 
 ```
+STEP 1 — Direction
 Is the ask "our network → GitHub privately"?
-  ├─ Yes, and controlled public egress IS acceptable → proxy + domain allow-list.
-  ├─ Yes, and public egress is categorically banned  → GHES, or a control exception.
+  ├─ Yes, and controlled public egress IS acceptable → proxy + domain allow-list. Done.
+  ├─ Yes, and public egress is categorically banned  → GHES, or a control exception. Done.
   └─ No ↓
 
-Can untrusted code run on this runner?
+STEP 2 — Trust (gate zero)
+Can untrusted code run here?
 (public repo, fork PRs, contributors editing workflows, unpinned actions)
-  └─ Yes → Do NOT attach a runner to the network.
-           Use OIDC gateway (5) or pull-based (7), or first
-           lock down runner-group scope, environments and action pinning.
+  └─ Yes → Do NOT attach a runner to the network. Only two paths remain viable:
+           • OIDC gateway (5) — ONLY with strict ref/environment claim scoping
+             AND per-operation authorization.
+           • Pull-based (7)   — ONLY with trusted promotion AND signature/policy
+             verification before deployment.
+           Cannot meet those conditions? → Stop. This needs a security architect,
+           not a network design.
   └─ No ↓
 
-Can the target simply PULL instead? (GitOps, queue, agent)
-  └─ Yes → Pull-based (7). Smallest trust boundary. Ask before designing a network.
+STEP 3 — Can the requirement be removed entirely?
+Could the target PULL instead of CI pushing to it? (GitOps, queue, agent)
+  └─ Yes → PREFER pull-based (7) where the trust-boundary reduction justifies the
+           deployment-model and operational change. If the customer cannot accept
+           that change, continue ↓ — this is a preference gate, not a terminus.
   └─ No ↓
 
-Is the target internet-reachable, just firewalled?
-  └─ Yes, and on GHEC → Static-IP larger runners (1). Simplest thing that works.
-  └─ No / not GHEC ↓
+STEP 4 — Is a private network path even needed?
+Is the target internet-reachable, and is the real blocker source-IP allow-listing?
+  ├─ No source-IP requirement → standard hosted runners may already work.
+  │                             Verify before designing anything further.
+  ├─ Yes AND on GHEC AND the job runs Ubuntu/Windows AND the target can allow the
+  │      assigned range → Static-IP larger runners (1). Simplest thing that works.
+  └─ Otherwise ↓
 
-Is it a handful of API operations rather than real network access?
+STEP 5 — Is it operations rather than reachability?
+A small, well-defined set of API operations?
   └─ Yes → OIDC gateway (5).
   └─ No ↓
 
-Is TLS break-and-inspect mandatory on that path?
-  └─ Yes → Self-hosted (3) or ARC (4). VNET injection needs a custom image
-           with every trust store validated — treat as a project, not a setting.
-  └─ No ↓
+STEP 6 — Host and path constraints
+  • Job needs macOS?             → Self-hosted on Apple hardware/provider (3). Done.
+  • Non-Azure runner location?   → Self-hosted (3), or ARC (4) on a suitably isolated
+                                    Kubernetes cluster if jobs are Linux containers.
+                                    Use the STEP 8 tie-break.
+  • TLS break-and-inspect on the path? → Self-hosted (3) or ARC (4) via STEP 8.
+                                    VNET injection would need a custom image with
+                                    EVERY trust store validated — a project, not a
+                                    setting.
+  None of these ↓
 
-Do jobs need macOS, or a non-Azure runner location?
-  └─ Yes → Self-hosted (3).
-  └─ No ↓
-
+STEP 7 — VNET injection feasibility
 Can every target be reached from a dedicated subnet in a SUPPORTED Azure region,
 with the required DNS, routes, peering/VPN/ExpressRoute and non-overlapping space?
-(Note: the SUBNET must be in a supported region — the target need not be.)
-  └─ No → Self-hosted (3) or ARC (4).
-  └─ Yes ↓
+(The SUBNET must be in a supported region — the target need not be.)
+  ├─ Yes, and on Team/Enterprise with larger-runner budget → VNET injection (2)
+  ├─ Yes, but no budget or not on Team+ → STEP 8
+  └─ No → STEP 8
 
-Is the RTO compatible with single-region CI and public-preview MANUAL failover?
-  └─ No → Design and validate multi-region first, whichever option you choose.
-  └─ Yes ↓
+STEP 8 — Self-managed tie-break
+Mature Kubernetes platform, able to run CI on a DEDICATED or strongly isolated
+cluster, and all jobs are Linux containers?
+  └─ Yes → ARC (4)
+  └─ No  → Self-hosted VM/VMSS (3)
 
-On Team/Enterprise, with budget for larger runners?
-  └─ Yes → VNET injection (2).
-  └─ No  → Mature, isolatable Kubernetes platform? → ARC (4). Else self-hosted (3).
+STEP 9 — Source-address check (applies to the option you landed on)
+Does the target need a known CIDR, or one fixed address?
+  • Known range  → subnet CIDR (2) or GitHub pool range (1) is sufficient.
+  • Fixed single → design SNAT via Azure Firewall / NVA / proxy.
+                   NAT Gateway solves the PUBLIC path only, never a private one.
+
+STEP 10 — Availability gate (applies to the option you landed on)
+Does it meet the stated CI RTO? Check per option:
+  static-runner region and capacity · VNET single-region plus public-preview MANUAL
+  failover · gateway multi-region · replicated queues/registries · multiple pull
+  agents · credential and desired-state availability.
+  └─ No → Do NOT issue a final recommendation until an option-specific multi-region
+          design AND a tested failover procedure meet the RTO.
 ```
 
 ---
@@ -292,7 +332,7 @@ On Team/Enterprise, with budget for larger runners?
 3. **The IP-based NSG template is being retired.** GitHub documented that the static-IP-range `.bicep` template *"is closing down and will be removed on or after 1 July 2026"*, replaced by DNS/domain allow-listing via the [meta endpoint](https://api.github.com/meta). **That date has passed but a passed date is not proof of removal — verify current status before advising.** Do not recommend it for new builds. Customers who hard-coded that IP list into Terraform will break as ranges rotate.
 4. **Domain allow-list maintenance is a real decision.** Explicit domain lists are least-privilege but new domains appear with only ~1 week's notice and no "last updated" timestamp — you need automated retrieval, diffing and approval. Wildcard lists are stable but broaden the trusted destination set. Make it a documented risk decision, not a default.
 5. **Static IP ranges vanish after 90 days of non-use** and cannot be recovered. Seasonal, DR and release-only pipelines are exposed.
-6. **Static IPs and VNET injection are mutually exclusive.** Choose one.
+6. **GitHub-managed static IP ranges and VNET injection cannot both be enabled on the same larger runner.** Choose one. (VNET injection can still reach a stable *public* egress IP via customer-managed NAT Gateway or Azure Firewall.)
 7. **Self-hosted runners below v2.329.0 are cut off** (enforced March 2026). Audit the fleet before promising a timeline.
 8. **Subnet sizing:** max concurrency **+30%**. IP exhaustion presents as random, hard-to-diagnose job failures.
 9. **Inbound is not blocked for you.** `AllowVNetInBound` means anything in the VNET can reach the runner NIC. Add an explicit deny — GitHub never needs inbound.
@@ -312,7 +352,7 @@ Full checklist in **[DISCOVERY-QUESTIONS.md](./DISCOVERY-QUESTIONS.md)**. The se
 3. *"Could the target pull instead of CI pushing to it?"* Frequently removes the whole problem.
 4. *"Is the target reachable from the internet at all, just firewalled?"* If yes, Option 1 may end the conversation in an hour.
 5. *"Does that path go through TLS inspection?"* Eliminates VNET injection if yes.
-6. *"Where must the fixed source address be observed — internet, peered VNet, VPN or ExpressRoute?"* Different answers, different options.
+6. *"Does the target need a known source **range**, or one **fixed** address — and where is it observed?"* A range is easy; a single fixed address on a private path needs SNAT design.
 7. *"Who owns the subnet and NSGs, and are they in the room?"* The network team is the usual critical path, not GitHub.
 
 ---
@@ -320,6 +360,8 @@ Full checklist in **[DISCOVERY-QUESTIONS.md](./DISCOVERY-QUESTIONS.md)**. The se
 ## Honesty notes
 
 - Written from GitHub Docs and GitHub Changelog as at **28 August 2026**. Not validated end-to-end against a live tenant.
+- Revised over **two adversarial review rounds**. Round one corrected seven materially misleading claims; round two corrected the source-address logic, the untrusted-code safety claims, and the static-IP mutual-exclusivity scope. Some judgements remain contested — see below.
+- **No option is unconditionally safe with untrusted code.** Options 5 and 7 are *conditionally* safe and only when their stated preconditions hold. Do not read the matrix ticks as guarantees.
 - **The option set is not exhaustive.** Notably absent: hybrid designs (e.g. static-IP runners for build plus pull-based deploy), third-party managed-runner vendors, and Azure DevOps-mediated patterns.
 - **No formal threat model was produced.** The trust guidance in section 2 is a prompt to engage a security architect, not a substitute for one.
 - Region lists, IP/domain guidance and preview status change frequently. Re-verify every specific before it reaches a customer.
